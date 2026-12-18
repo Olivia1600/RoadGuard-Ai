@@ -8,7 +8,11 @@ import cv2
 import numpy as np
 
 from app.core.config import settings
-from app.services.severity_service import estimate_visual_severity
+from app.services.severity_service import (
+    build_detection_matrix_summary,
+    compute_region_visual_metrics,
+    estimate_visual_severity,
+)
 
 # Standard RDD2022-compatible road damage class mapping
 RDD_CLASS_MAP: Dict[int, str] = {
@@ -30,6 +34,7 @@ class DetectionItem:
     severity: str
     severity_score: float
     is_uncertain: bool
+    severity_metrics: Dict[str, Any] = field(default_factory=dict)
     frame_index: Optional[int] = None
     track_id: Optional[int] = None
 
@@ -43,6 +48,7 @@ class InferenceResult:
     inference_latency_ms: float = 0.0
     uncertainty_flagged: bool = False
     image_quality: Dict[str, Any] = field(default_factory=dict)
+    detection_matrix: Dict[str, Any] = field(default_factory=dict)
     message: str = ""
     setup_instructions: Optional[str] = None
 
@@ -80,6 +86,27 @@ def _normalize_label(raw_name: str, cls_id: int) -> str:
     return aliases.get(name, RDD_CLASS_MAP.get(cls_id, "other_deterioration"))
 
 
+def _iou(a: Dict[str, float], b: Dict[str, float]) -> float:
+    ix1 = max(a["x1"], b["x1"])
+    iy1 = max(a["y1"], b["y1"])
+    ix2 = min(a["x2"], b["x2"])
+    iy2 = min(a["y2"], b["y2"])
+    inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
+    if inter <= 0:
+        return 0.0
+    area_a = max(1.0, (a["x2"] - a["x1"]) * (a["y2"] - a["y1"]))
+    area_b = max(1.0, (b["x2"] - b["x1"]) * (b["y2"] - b["y1"]))
+    return inter / (area_a + area_b - inter)
+
+
+def _enhance_contrast_clahe(img_bgr: np.ndarray) -> np.ndarray:
+    lab = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2LAB)
+    l_chan, a_chan, b_chan = cv2.split(lab)
+    clahe = cv2.createCLAHE(clipLimit=2.2, tileGridSize=(8, 8))
+    cl = clahe.apply(l_chan)
+    return cv2.cvtColor(cv2.merge((cl, a_chan, b_chan)), cv2.COLOR_LAB2BGR)
+
+
 def draw_detections_on_frame(frame: np.ndarray, detections: List[DetectionItem]) -> np.ndarray:
     annotated = frame.copy()
     color_map = {
@@ -88,24 +115,23 @@ def draw_detections_on_frame(frame: np.ndarray, detections: List[DetectionItem])
         "MEDIUM": (11, 158, 245),    # Amber
         "LOW": (94, 197, 34),        # Green
     }
-    for det in detections:
+    for idx, det in enumerate(detections, start=1):
         box = det.bounding_box
         x1, y1, x2, y2 = int(box["x1"]), int(box["y1"]), int(box["x2"]), int(box["y2"])
         color = color_map.get(det.severity, (245, 158, 11))
         cv2.rectangle(annotated, (x1, y1), (x2, y2), color, 2)
-        tag = f"{det.damage_category.replace('_', ' ')} {det.confidence:.0%} [{det.severity}]"
+        prefix = f"#{det.track_id}" if det.track_id is not None else f"#{idx}"
+        tag = f"{prefix} {det.damage_category.replace('_', ' ')} {det.confidence:.0%} [{det.severity}]"
         if det.is_uncertain:
             tag += " ?"
-        if det.track_id is not None:
-            tag = f"#{det.track_id} " + tag
-        (tw, th), _ = cv2.getTextSize(tag, cv2.FONT_HERSHEY_SIMPLEX, 0.5, 1)
+        (tw, th), _ = cv2.getTextSize(tag, cv2.FONT_HERSHEY_SIMPLEX, 0.48, 1)
         cv2.rectangle(annotated, (x1, max(0, y1 - th - 8)), (x1 + tw + 6, y1), color, -1)
         cv2.putText(
             annotated,
             tag,
             (x1 + 3, max(12, y1 - 4)),
             cv2.FONT_HERSHEY_SIMPLEX,
-            0.5,
+            0.48,
             (255, 255, 255),
             1,
             cv2.LINE_AA,
@@ -166,6 +192,71 @@ class RoadDamageDetector:
             self._load_error = str(exc)
             return False, f"Failed to load YOLO weights: {exc}"
 
+    def _extract_detections(
+        self,
+        img_bgr: np.ndarray,
+        yolo_results,
+        quality: Dict[str, Any],
+    ) -> List[DetectionItem]:
+        h, w = img_bgr.shape[:2]
+        img_area = float(max(1, h * w))
+        items: List[DetectionItem] = []
+
+        if not yolo_results:
+            return items
+        res = yolo_results[0]
+        names = res.names or {}
+        if res.boxes is None:
+            return items
+
+        for box in res.boxes:
+            x1, y1, x2, y2 = [float(v) for v in box.xyxy[0].tolist()]
+            score = float(box.conf[0].item())
+            cls_id = int(box.cls[0].item())
+            category = _normalize_label(str(names.get(cls_id, "")), cls_id)
+            box_area = max(0.0, (x2 - x1) * (y2 - y1))
+            region_metrics = compute_region_visual_metrics(img_bgr, x1, y1, x2, y2)
+            sev_label, sev_score, _, metrics_matrix = estimate_visual_severity(
+                category,
+                box_area / img_area,
+                score,
+                darkness_contrast=region_metrics["darkness_contrast"],
+                edge_roughness=region_metrics["edge_roughness"],
+            )
+            is_uncertain = score < UNCERTAINTY_CONFIDENCE_THRESHOLD or quality.get("is_blurry", False)
+            items.append(
+                DetectionItem(
+                    damage_category=category,
+                    confidence=round(score, 4),
+                    bounding_box={
+                        "x1": round(x1, 1),
+                        "y1": round(y1, 1),
+                        "x2": round(x2, 1),
+                        "y2": round(y2, 1),
+                        "width": round(x2 - x1, 1),
+                        "height": round(y2 - y1, 1),
+                    },
+                    severity=sev_label,
+                    severity_score=sev_score,
+                    is_uncertain=is_uncertain,
+                    severity_metrics=metrics_matrix,
+                )
+            )
+        return items
+
+    def _merge_detections(
+        self,
+        primary: List[DetectionItem],
+        secondary: List[DetectionItem],
+        iou_thresh: float = 0.45,
+    ) -> List[DetectionItem]:
+        merged = list(primary)
+        for cand in secondary:
+            if not any(_iou(cand.bounding_box, ex.bounding_box) >= iou_thresh for ex in merged):
+                merged.append(cand)
+        merged.sort(key=lambda d: d.severity_score, reverse=True)
+        return merged
+
     def predict_image(
         self,
         image_path: Path,
@@ -191,54 +282,38 @@ class RoadDamageDetector:
                 setup_instructions=err,
             )
 
-        conf = conf_threshold if conf_threshold is not None else settings.AI_CONFIDENCE_THRESHOLD
+        # Use sensitive threshold (default 0.18 if user left default 0.25) + multi-pass CLAHE to catch smaller potholes
+        raw_conf = conf_threshold if conf_threshold is not None else settings.AI_CONFIDENCE_THRESHOLD
+        effective_conf = min(raw_conf, 0.18) if abs(raw_conf - 0.25) < 1e-6 else raw_conf
+
         t0 = time.perf_counter()
-        results = self._model.predict(
+        res_primary = self._model.predict(
             source=img,
-            conf=conf,
-            iou=settings.AI_IOU_THRESHOLD,
+            conf=effective_conf,
+            iou=0.55,
+            imgsz=640,
+            max_det=100,
             device=settings.AI_DEVICE,
             verbose=False,
         )
+        dets_primary = self._extract_detections(img, res_primary, quality)
+
+        # Second pass on CLAHE contrast-enhanced image to recover low-contrast / shadowed / smaller potholes
+        clahe_img = _enhance_contrast_clahe(img)
+        res_clahe = self._model.predict(
+            source=clahe_img,
+            conf=max(0.15, effective_conf),
+            iou=0.55,
+            imgsz=640,
+            max_det=100,
+            device=settings.AI_DEVICE,
+            verbose=False,
+        )
+        dets_clahe = self._extract_detections(img, res_clahe, quality)
+        detections = self._merge_detections(dets_primary, dets_clahe, iou_thresh=0.45)
+
         latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
-
-        h, w = img.shape[:2]
-        img_area = float(max(1, h * w))
-        detections: List[DetectionItem] = []
-        any_uncertain = False
-
-        if results:
-            res = results[0]
-            names = res.names or {}
-            if res.boxes is not None:
-                for box in res.boxes:
-                    x1, y1, x2, y2 = [float(v) for v in box.xyxy[0].tolist()]
-                    score = float(box.conf[0].item())
-                    cls_id = int(box.cls[0].item())
-                    category = _normalize_label(str(names.get(cls_id, "")), cls_id)
-                    box_area = max(0.0, (x2 - x1) * (y2 - y1))
-                    sev_label, sev_score, _ = estimate_visual_severity(category, box_area / img_area, score)
-                    is_uncertain = score < UNCERTAINTY_CONFIDENCE_THRESHOLD or quality["is_blurry"]
-                    if is_uncertain:
-                        any_uncertain = True
-
-                    detections.append(
-                        DetectionItem(
-                            damage_category=category,
-                            confidence=round(score, 4),
-                            bounding_box={
-                                "x1": round(x1, 1),
-                                "y1": round(y1, 1),
-                                "x2": round(x2, 1),
-                                "y2": round(y2, 1),
-                                "width": round(x2 - x1, 1),
-                                "height": round(y2 - y1, 1),
-                            },
-                            severity=sev_label,
-                            severity_score=sev_score,
-                            is_uncertain=is_uncertain,
-                        )
-                    )
+        any_uncertain = any(d.is_uncertain for d in detections)
 
         annotated_rel: Optional[str] = None
         if output_annotated_path is not None:
@@ -246,6 +321,17 @@ class RoadDamageDetector:
             annotated_img = draw_detections_on_frame(img, detections)
             cv2.imwrite(str(output_annotated_path), annotated_img)
             annotated_rel = output_annotated_path.name
+
+        matrix = build_detection_matrix_summary(
+            [
+                {
+                    "severity": d.severity,
+                    "confidence": d.confidence,
+                    "severity_metrics": d.severity_metrics,
+                }
+                for d in detections
+            ]
+        )
 
         return InferenceResult(
             model_available=True,
@@ -255,6 +341,7 @@ class RoadDamageDetector:
             inference_latency_ms=latency_ms,
             uncertainty_flagged=any_uncertain,
             image_quality=quality,
+            detection_matrix=matrix,
             message=f"Detected {len(detections)} road damage region(s) in {latency_ms} ms.",
         )
 
@@ -272,52 +359,44 @@ class RoadDamageDetector:
                 setup_instructions=err,
             )
 
-        conf = conf_threshold if conf_threshold is not None else settings.AI_CONFIDENCE_THRESHOLD
+        raw_conf = conf_threshold if conf_threshold is not None else settings.AI_CONFIDENCE_THRESHOLD
+        effective_conf = min(raw_conf, 0.18) if abs(raw_conf - 0.25) < 1e-6 else raw_conf
+        quality = assess_image_quality(frame_bgr)
+
         t0 = time.perf_counter()
         results = self._model.predict(
             source=frame_bgr,
-            conf=conf,
-            iou=settings.AI_IOU_THRESHOLD,
+            conf=effective_conf,
+            iou=0.55,
+            imgsz=640,
+            max_det=100,
             device=settings.AI_DEVICE,
             verbose=False,
         )
+        detections = self._extract_detections(frame_bgr, results, quality)
+        detections.sort(key=lambda d: d.severity_score, reverse=True)
         latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
-        h, w = frame_bgr.shape[:2]
-        img_area = float(max(1, h * w))
-        detections: List[DetectionItem] = []
-        if results and results[0].boxes is not None:
-            names = results[0].names or {}
-            for box in results[0].boxes:
-                x1, y1, x2, y2 = [float(v) for v in box.xyxy[0].tolist()]
-                score = float(box.conf[0].item())
-                cls_id = int(box.cls[0].item())
-                category = _normalize_label(str(names.get(cls_id, "")), cls_id)
-                box_area = max(0.0, (x2 - x1) * (y2 - y1))
-                sev_label, sev_score, _ = estimate_visual_severity(category, box_area / img_area, score)
-                detections.append(
-                    DetectionItem(
-                        damage_category=category,
-                        confidence=round(score, 4),
-                        bounding_box={
-                            "x1": round(x1, 1),
-                            "y1": round(y1, 1),
-                            "x2": round(x2, 1),
-                            "y2": round(y2, 1),
-                            "width": round(x2 - x1, 1),
-                            "height": round(y2 - y1, 1),
-                        },
-                        severity=sev_label,
-                        severity_score=sev_score,
-                        is_uncertain=score < UNCERTAINTY_CONFIDENCE_THRESHOLD,
-                    )
-                )
+
+        matrix = build_detection_matrix_summary(
+            [
+                {
+                    "severity": d.severity,
+                    "confidence": d.confidence,
+                    "severity_metrics": d.severity_metrics,
+                }
+                for d in detections
+            ]
+        )
+
         return InferenceResult(
             model_available=True,
             status="COMPLETED",
             detections=detections,
             inference_latency_ms=latency_ms,
             uncertainty_flagged=any(d.is_uncertain for d in detections),
-            message="Frame processed.",
+            image_quality=quality,
+            detection_matrix=matrix,
+            message=f"Detected {len(detections)} defect(s) in frame.",
         )
 
     def predict_video(
@@ -356,7 +435,6 @@ class RoadDamageDetector:
         fourcc = cv2.VideoWriter_fourcc(*"mp4v")
         writer = cv2.VideoWriter(str(output_video_path), fourcc, fps, (width, height))
 
-        # Simple centroid/IoU temporal tracker to avoid counting the same pothole repeatedly
         active_tracks: List[Dict[str, Any]] = []
         next_track_id = 1
         unique_detections: List[DetectionItem] = []

@@ -23,9 +23,15 @@ from app.services.storage_service import extract_exif_gps, resolve_storage_path,
 router = APIRouter(prefix="/api/reports", tags=["Road Reports"])
 
 
+RESOLVED_STATUSES = {"REPAIRED", "VERIFIED", "CLOSED", "RESOLVED"}
+
+
 def _serialize_report(r: RoadReport) -> dict:
     data = RoadReportOut.model_validate(r).model_dump()
     data["reporter_name"] = r.reporter.full_name if r.reporter else None
+    is_resolved = r.damage_status in RESOLVED_STATUSES
+    data["is_resolved"] = is_resolved
+    data["resolution_label"] = "RESOLVED" if is_resolved else "UNRESOLVED"
     det_list = data.get("detections") or []
     if not det_list and r.primary_category:
         det_list = [{"damage_category": r.primary_category}]

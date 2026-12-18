@@ -58,6 +58,7 @@ def _persist_detection_report(
             "model_available": inf_res.model_available,
             "latency_ms": inf_res.inference_latency_ms,
             "image_quality": inf_res.image_quality,
+            "detection_matrix": inf_res.detection_matrix,
             "message": inf_res.message,
             "setup_instructions": inf_res.setup_instructions,
         },
@@ -150,6 +151,8 @@ async def detect_image(
             "confidence": d.confidence,
             "bounding_box": d.bounding_box,
             "severity": d.severity,
+            "severity_score": d.severity_score,
+            "severity_metrics": d.severity_metrics,
             "is_uncertain": d.is_uncertain,
         }
         for d in inf_res.detections
@@ -170,6 +173,7 @@ async def detect_image(
         "inference_latency_ms": inf_res.inference_latency_ms,
         "uncertainty_flagged": inf_res.uncertainty_flagged,
         "image_quality": inf_res.image_quality,
+        "detection_matrix": inf_res.detection_matrix,
         "image_path": report.image_path,
         "annotated_image_path": report.annotated_image_path,
         "severity_estimate": report.severity_estimate,
@@ -366,22 +370,41 @@ async def live_detection_ws(websocket: WebSocket):
                 continue
 
             res = detector.predict_frame_array(frame, conf_threshold=conf)
+            det_list = [
+                {
+                    "damage_category": d.damage_category,
+                    "confidence": d.confidence,
+                    "bounding_box": d.bounding_box,
+                    "severity": d.severity,
+                    "severity_score": d.severity_score,
+                    "severity_metrics": d.severity_metrics,
+                    "is_uncertain": d.is_uncertain,
+                }
+                for d in res.detections
+            ]
+            sev_order = {"LOW": 1, "MEDIUM": 2, "HIGH": 3, "CRITICAL": 4}
+            top_sev = (
+                max(det_list, key=lambda x: (sev_order.get(x["severity"], 0), x["confidence"]))["severity"]
+                if det_list
+                else "LOW"
+            )
+            advisory = build_post_detection_advisory(
+                det_list,
+                top_sev,
+                uncertainty_flagged=res.uncertainty_flagged,
+                image_quality=res.image_quality,
+            )
             await websocket.send_json(
                 {
                     "status": res.status,
                     "model_available": res.model_available,
                     "latency_ms": res.inference_latency_ms,
                     "message": res.message,
-                    "detections": [
-                        {
-                            "damage_category": d.damage_category,
-                            "confidence": d.confidence,
-                            "bounding_box": d.bounding_box,
-                            "severity": d.severity,
-                            "is_uncertain": d.is_uncertain,
-                        }
-                        for d in res.detections
-                    ],
+                    "frame_width": frame.shape[1],
+                    "frame_height": frame.shape[0],
+                    "detection_matrix": res.detection_matrix,
+                    "detections": det_list,
+                    "advisory": advisory,
                 }
             )
     except WebSocketDisconnect:
