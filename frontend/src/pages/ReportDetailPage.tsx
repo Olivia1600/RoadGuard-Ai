@@ -94,7 +94,19 @@ export function ReportDetailPage() {
         </div>
         <div className="flex items-center gap-2">
           <SeverityBadge severity={report.severity_estimate} />
-          <StatusBadge status={report.damage_status} />
+          <StatusBadge status={report.damage_status} isResolved={report.is_resolved} />
+          {isStaff && !report.is_resolved && (
+            <button
+              onClick={async () => {
+                await api.put(`/api/reports/${id}`, { damage_status: 'RESOLVED' });
+                await queryClient.invalidateQueries({ queryKey: ['report', id] });
+                addToast('Issue marked as RESOLVED', 'success');
+              }}
+              className="rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-700"
+            >
+              Mark Resolved
+            </button>
+          )}
           {(user?.role === 'admin' || (report.reporter_id === user?.id && report.damage_status === 'REPORTED')) && (
             <button
               onClick={() => setConfirmDelete(true)}

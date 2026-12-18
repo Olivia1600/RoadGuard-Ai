@@ -19,6 +19,7 @@ import { Card } from '../components/ui/Card';
 import { SeverityBadge } from '../components/ui/Badge';
 import { InfoTip } from '../components/ui/InfoTip';
 import { AdvisoryPanel } from '../components/ui/AdvisoryPanel';
+import { DetectionMatrixTable } from '../components/ui/DetectionMatrixTable';
 import { useToast } from '../context/ToastContext';
 
 type Mode = 'image' | 'batch' | 'video';
@@ -541,7 +542,10 @@ export function DetectPage() {
         </Card>
       </div>
 
-      {/* Post-Detection Actionable Safety & Engineering Guidelines */}
+      {/* Multi-Metric Detection Matrix & Post-Detection Guidelines */}
+      {result && (result.type === 'image' || result.type === 'report') && result.data.detections?.length > 0 && (
+        <DetectionMatrixTable detections={result.data.detections} matrix={result.data.detection_matrix} />
+      )}
       {result && (result.type === 'image' || result.type === 'report') && result.data.advisory && (
         <AdvisoryPanel advisory={result.data.advisory} />
       )}

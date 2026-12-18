@@ -100,9 +100,10 @@ export function ReportsPage() {
           <option value="INSPECTED">INSPECTED</option>
           <option value="ASSIGNED">ASSIGNED</option>
           <option value="IN_PROGRESS">IN PROGRESS</option>
-          <option value="REPAIRED">REPAIRED</option>
-          <option value="VERIFIED">VERIFIED</option>
-          <option value="CLOSED">CLOSED</option>
+          <option value="REPAIRED">REPAIRED (Resolved)</option>
+          <option value="VERIFIED">VERIFIED (Resolved)</option>
+          <option value="RESOLVED">RESOLVED</option>
+          <option value="CLOSED">CLOSED (Resolved)</option>
         </select>
       </Card>
 
@@ -144,7 +145,7 @@ export function ReportsPage() {
                   </div>
                   <p className="text-xs text-slate-500 line-clamp-1">{r.road_name || 'Location unspecified'}</p>
                   <div className="flex items-center justify-between pt-2">
-                    <StatusBadge status={r.damage_status} />
+                    <StatusBadge status={r.damage_status} isResolved={r.is_resolved} />
                     <span className="text-[11px] text-slate-400">
                       {new Date(r.created_at).toLocaleDateString()}
                     </span>
